@@ -1,0 +1,15 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Temporary placeholder model to confirm Prisma migrations work with Neon Postgres.
+model SystemCheck {
+  id        Int      @id @default(autoincrement())
+  note      String   @default("init")
+  createdAt DateTime @default(now())
+}
