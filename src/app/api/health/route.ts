@@ -1,9 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 
-// Ensure Next.js runs this route on every request instead of caching it at build time.
-export const dynamic = "force-dynamic";
-
 export async function GET() {
   try {
     // Run a minimal query to verify the PostgreSQL connection is alive.
