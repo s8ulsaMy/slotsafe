@@ -36,10 +36,9 @@ model Slot {
 
 model Booking {
   id            String   @id @default(cuid())
-  slotId        String
+  slotId        String   @unique
   slot          Slot     @relation(fields: [slotId], references: [id], onDelete: Cascade)
   customerName  String
   customerEmail String
   createdAt     DateTime @default(now())
-  // Intentionally no @unique on slotId yet; added in Phase 3 concurrency fix.
 }

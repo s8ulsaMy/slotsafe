@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 
 export const bookingInputSchema = z.object({
@@ -58,9 +59,8 @@ export async function createBooking(input: unknown): Promise<BookingResult> {
     };
   }
 
-  // NAIVE: has a race condition, fixed in Phase 3
-  // Query 1: check whether a booking already exists for this slot.
-  const existingBooking = await db.booking.findFirst({
+  // Fast-path check for sequential requests before attempting insert.
+  const existingBooking = await db.booking.findUnique({
     where: { slotId },
     select: { id: true },
   });
@@ -73,25 +73,42 @@ export async function createBooking(input: unknown): Promise<BookingResult> {
     };
   }
 
-  // Optional local-only delay to widen the race window between check and insert.
+  // Optional local-only delay to test race-window behavior against the DB constraint.
   const raceDelayMs = getRaceDelayMs();
   if (raceDelayMs > 0) {
     await new Promise((resolve) => setTimeout(resolve, raceDelayMs));
   }
 
-  // Query 2: create the booking without a transaction or unique constraint.
-  const booking = await db.booking.create({
-    data: {
-      slotId,
-      customerName,
-      customerEmail,
-    },
-    select: { id: true },
-  });
+  // Database unique constraint on Booking.slotId is the concurrency guarantee:
+  // concurrent inserts for the same slot fail with Prisma P2002.
+  try {
+    const booking = await db.booking.create({
+      data: {
+        slotId,
+        customerName,
+        customerEmail,
+      },
+      select: { id: true },
+    });
 
-  return {
-    ok: true,
-    bookingId: booking.id,
-    message: "Appointment booked! Your slot is confirmed.",
-  };
+    return {
+      ok: true,
+      bookingId: booking.id,
+      message: "Appointment booked! Your slot is confirmed.",
+    };
+  } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    ) {
+      return {
+        ok: false,
+        code: "ALREADY_BOOKED",
+        error: "This slot has already been booked. Please choose another time.",
+      };
+    }
+
+    // Re-throw unexpected database errors so callers do not treat them as conflicts.
+    throw error;
+  }
 }
