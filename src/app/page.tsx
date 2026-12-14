@@ -2,7 +2,11 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { connection } from "next/server";
 import { db } from "@/lib/db";
-import { BookingSlots, type SlotItem } from "@/components/BookingSlots";
+import {
+  BookingSlots,
+  type ServiceItem,
+  type SlotItem,
+} from "@/components/BookingSlots";
 
 type HomeProps = {
   searchParams: Promise<{ service?: string }>;
@@ -19,15 +23,6 @@ const timeFormatter = new Intl.DateTimeFormat("en-US", {
   minute: "2-digit",
 });
 
-async function getDbHealth(): Promise<"connected" | "error"> {
-  try {
-    await db.$queryRaw`SELECT 1`;
-    return "connected";
-  } catch {
-    return "error";
-  }
-}
-
 async function BookingContent({
   searchParams,
 }: {
@@ -37,57 +32,55 @@ async function BookingContent({
   await connection();
 
   const params = await searchParams;
-  const [health, services] = await Promise.all([
-    getDbHealth(),
-    db.service.findMany({ orderBy: { name: "asc" } }),
-  ]);
-
-  // Pick the requested service from ?service=ID, or default to the first service.
-  const selectedService =
-    services.find((s) => s.id === params.service) ?? services[0] ?? null;
-
   const now = new Date();
-  const slots = selectedService
-    ? await db.slot.findMany({
-        where: {
-          serviceId: selectedService.id,
-          startsAt: { gte: now },
+
+  let health: "connected" | "error" = "connected";
+  let services: ServiceItem[] = [];
+  let slots: SlotItem[] = [];
+
+  try {
+    // Fetch all services and upcoming slots in parallel, deriving DB health from query success.
+    const [rawServices, rawSlots] = await Promise.all([
+      db.service.findMany({
+        orderBy: { name: "asc" },
+        select: {
+          id: true,
+          name: true,
+          durationMinutes: true,
         },
-        include: {
-          bookings: {
-            select: { id: true },
-            take: 1,
+      }),
+      db.slot.findMany({
+        where: { startsAt: { gte: now } },
+        select: {
+          id: true,
+          serviceId: true,
+          startsAt: true,
+          _count: {
+            select: { bookings: true },
           },
         },
         orderBy: { startsAt: "asc" },
-      })
-    : [];
+      }),
+    ]);
 
-  // Group slots by formatted day label while preserving chronological order.
-  const dayMap = new Map<string, SlotItem[]>();
-  for (const slot of slots) {
-    const dayLabel = dayFormatter.format(slot.startsAt);
-    const timeLabel = timeFormatter.format(slot.startsAt);
-    const item: SlotItem = {
+    services = rawServices;
+    slots = rawSlots.map((slot) => ({
       id: slot.id,
-      startsAtIso: slot.startsAt.toISOString(),
-      dayLabel,
-      timeLabel,
-      isBooked: slot.bookings.length > 0,
-    };
-
-    const existing = dayMap.get(dayLabel);
-    if (existing) {
-      existing.push(item);
-    } else {
-      dayMap.set(dayLabel, [item]);
-    }
+      serviceId: slot.serviceId,
+      dayLabel: dayFormatter.format(slot.startsAt),
+      timeLabel: timeFormatter.format(slot.startsAt),
+      isBooked: slot._count.bookings > 0,
+    }));
+  } catch (error) {
+    console.error("Failed to load booking data:", error);
+    health = "error";
   }
 
-  const dayGroups = Array.from(dayMap.entries()).map(([dayLabel, daySlots]) => ({
-    dayLabel,
-    slots: daySlots,
-  }));
+  // Pick the requested service from ?service=ID, or default to the first service.
+  const initialServiceId =
+    services.find((s) => s.id === params.service)?.id ??
+    services[0]?.id ??
+    null;
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
@@ -118,57 +111,11 @@ async function BookingContent({
         </Link>
       </header>
 
-      <section aria-label="Services">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
-          Select a Service
-        </h2>
-
-        {services.length === 0 ? (
-          <p className="mt-2 text-sm text-zinc-600">
-            No services available yet. Run the database seed script.
-          </p>
-        ) : (
-          <div className="mt-2.5 grid gap-3 sm:grid-cols-3">
-            {services.map((service) => {
-              const isActive = selectedService?.id === service.id;
-              return (
-                <Link
-                  key={service.id}
-                  href={`/?service=${service.id}`}
-                  className={`rounded-xl border p-4 transition ${
-                    isActive
-                      ? "border-zinc-900 bg-zinc-900 text-white shadow-sm"
-                      : "border-zinc-200 bg-white text-zinc-900 hover:border-zinc-400"
-                  }`}
-                >
-                  <div className="text-sm font-semibold">{service.name}</div>
-                  <div
-                    className={`mt-1 text-xs ${
-                      isActive ? "text-zinc-300" : "text-zinc-500"
-                    }`}
-                  >
-                    {service.durationMinutes} minutes
-                  </div>
-                </Link>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {selectedService && (
-        <section aria-label="Available appointment slots">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-            Upcoming Slots — {selectedService.name}
-          </h2>
-          <BookingSlots
-            key={selectedService.id}
-            serviceName={selectedService.name}
-            durationMinutes={selectedService.durationMinutes}
-            dayGroups={dayGroups}
-          />
-        </section>
-      )}
+      <BookingSlots
+        services={services}
+        slots={slots}
+        initialServiceId={initialServiceId}
+      />
     </div>
   );
 }
