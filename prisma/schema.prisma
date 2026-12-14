@@ -7,9 +7,39 @@ datasource db {
   provider = "postgresql"
 }
 
-// Temporary placeholder model to confirm Prisma migrations work with Neon Postgres.
+// Temporary placeholder model from Phase 1.
 model SystemCheck {
   id        Int      @id @default(autoincrement())
   note      String   @default("init")
   createdAt DateTime @default(now())
+}
+
+model Service {
+  id              String   @id @default(cuid())
+  name            String   @unique
+  durationMinutes Int
+  createdAt       DateTime @default(now())
+  slots           Slot[]
+}
+
+model Slot {
+  id        String    @id @default(cuid())
+  serviceId String
+  service   Service   @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  startsAt  DateTime
+  endsAt    DateTime
+  bookings  Booking[]
+
+  // Prevent duplicate slots for the same service at the same start time.
+  @@unique([serviceId, startsAt])
+}
+
+model Booking {
+  id            String   @id @default(cuid())
+  slotId        String
+  slot          Slot     @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  customerName  String
+  customerEmail String
+  createdAt     DateTime @default(now())
+  // Intentionally no @unique on slotId yet; added in Phase 3 concurrency fix.
 }
