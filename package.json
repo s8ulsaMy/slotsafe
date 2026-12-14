@@ -8,7 +8,9 @@
     "start": "next start",
     "lint": "eslint",
     "postinstall": "prisma generate",
-    "db:seed": "prisma db seed"
+    "db:seed": "prisma db seed",
+    "race:prepare": "tsx scripts/prepare-race-slot.ts",
+    "race:count": "tsx scripts/count-bookings.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
