@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { connection } from "next/server";
 import { getAvailability } from "@/lib/availability";
+import { AiBookingAssistant } from "@/components/AiBookingAssistant";
 import {
   BookingSlots,
   type ServiceItem,
@@ -69,6 +70,8 @@ async function BookingContent({
           DB: {health === "connected" ? "Connected" : "Error"}
         </Link>
       </header>
+
+      <AiBookingAssistant />
 
       <BookingSlots
         services={services}

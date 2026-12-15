@@ -4,6 +4,14 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createBooking } from "@/server/booking";
 import type { ServiceItem, SlotItem } from "@/lib/availability";
+import {
+  applyLiveAvailabilityEvent,
+  computeEffectiveSlots,
+  createInitialLiveSlotOverrides,
+  parseLiveAvailabilityMessage,
+  reconcileOverridesAfterResync,
+  type LiveSlotOverrides,
+} from "@/lib/availability-client";
 
 export type { ServiceItem, SlotItem };
 
@@ -25,7 +33,10 @@ export function BookingSlots({
     sourceSlots: SlotItem[];
     slots: SlotItem[];
   } | null>(null);
-  const [liveBookedIds, setLiveBookedIds] = useState<Record<string, true>>({});
+  const [liveOverrides, setLiveOverrides] = useState<LiveSlotOverrides>(
+    createInitialLiveSlotOverrides
+  );
+  const liveOverridesRef = useRef(liveOverrides);
   const latestSlotsPropRef = useRef(slots);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(
     initialServiceId
@@ -44,6 +55,10 @@ export function BookingSlots({
   }, [slots]);
 
   useEffect(() => {
+    liveOverridesRef.current = liveOverrides;
+  }, [liveOverrides]);
+
+  useEffect(() => {
     selectedSlotRef.current = selectedSlot;
   }, [selectedSlot]);
 
@@ -52,10 +67,8 @@ export function BookingSlots({
       resyncState && resyncState.sourceSlots === slots
         ? resyncState.slots
         : slots;
-    return base.map((slot) =>
-      liveBookedIds[slot.id] ? { ...slot, isBooked: true } : slot
-    );
-  }, [resyncState, slots, liveBookedIds]);
+    return computeEffectiveSlots(base, liveOverrides);
+  }, [resyncState, slots, liveOverrides]);
 
   // Subscribe to real-time availability updates while mounted.
   useEffect(() => {
@@ -79,6 +92,7 @@ export function BookingSlots({
     async function refreshFromServer() {
       if (isRefreshing || isDisposed) return;
       isRefreshing = true;
+      const fetchStartedSeq = liveOverridesRef.current.eventSeq;
 
       try {
         const res = await fetch("/api/availability", { cache: "no-store" });
@@ -87,14 +101,20 @@ export function BookingSlots({
         if (!Array.isArray(data.slots) || isDisposed) return;
 
         const nextSlots = data.slots as SlotItem[];
+        const reconciled = reconcileOverridesAfterResync(
+          liveOverridesRef.current,
+          fetchStartedSeq
+        );
+        const merged = computeEffectiveSlots(nextSlots, reconciled);
+        const bookedIds = new Set(
+          merged.filter((s) => s.isBooked).map((s) => s.id)
+        );
+
         setResyncState({
           sourceSlots: latestSlotsPropRef.current,
           slots: nextSlots,
         });
-
-        const bookedIds = new Set(
-          nextSlots.filter((s) => s.isBooked).map((s) => s.id)
-        );
+        setLiveOverrides(reconciled);
         clearSelectedIfBooked(bookedIds);
       } catch {
         // Ignore transient resync failures; PostgreSQL remains authoritative.
@@ -104,27 +124,16 @@ export function BookingSlots({
     }
 
     const handleAvailability = (event: MessageEvent) => {
-      try {
-        const payload = JSON.parse(event.data) as {
-          type?: unknown;
-          slotId?: unknown;
-          isBooked?: unknown;
-        };
-        if (
-          payload.type !== "slot_booked" ||
-          typeof payload.slotId !== "string" ||
-          payload.isBooked !== true
-        ) {
-          return;
-        }
+      const message = parseLiveAvailabilityMessage(String(event.data));
+      if (!message) return;
 
-        const bookedSlotId = payload.slotId;
-        setLiveBookedIds((prev) =>
-          prev[bookedSlotId] ? prev : { ...prev, [bookedSlotId]: true }
-        );
-        clearSelectedIfBooked(new Set([bookedSlotId]));
-      } catch {
-        // Ignore malformed SSE payloads.
+      setLiveOverrides((prev) => applyLiveAvailabilityEvent(prev, message));
+
+      if (message.type === "slot_booked") {
+        clearSelectedIfBooked(new Set([message.slotId]));
+      } else {
+        // Reconcile with PostgreSQL in case the slot was booked before SSE opened.
+        void refreshFromServer();
       }
     };
 

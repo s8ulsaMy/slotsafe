@@ -11,6 +11,8 @@ export type ServiceItem = {
 export type SlotItem = {
   id: string;
   serviceId: string;
+  startsAt: string;
+  endsAt: string;
   dayLabel: string;
   timeLabel: string;
   isBooked: boolean;
@@ -52,7 +54,16 @@ function getSafeRedis(): Redis | null {
 function isValidAvailabilityData(value: unknown): value is AvailabilityData {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
-  return Array.isArray(candidate.services) && Array.isArray(candidate.slots);
+  if (!Array.isArray(candidate.services) || !Array.isArray(candidate.slots)) {
+    return false;
+  }
+  return candidate.slots.every(
+    (slot) =>
+      slot &&
+      typeof slot === "object" &&
+      typeof (slot as Record<string, unknown>).startsAt === "string" &&
+      typeof (slot as Record<string, unknown>).endsAt === "string"
+  );
 }
 
 /**
@@ -76,8 +87,13 @@ export async function fetchAvailabilityFromDb(): Promise<AvailabilityData> {
         id: true,
         serviceId: true,
         startsAt: true,
+        endsAt: true,
         _count: {
-          select: { bookings: true },
+          select: {
+            bookings: {
+              where: { status: { not: "CANCELLED" } },
+            },
+          },
         },
       },
       orderBy: { startsAt: "asc" },
@@ -87,6 +103,8 @@ export async function fetchAvailabilityFromDb(): Promise<AvailabilityData> {
   const slots: SlotItem[] = rawSlots.map((slot) => ({
     id: slot.id,
     serviceId: slot.serviceId,
+    startsAt: slot.startsAt.toISOString(),
+    endsAt: slot.endsAt.toISOString(),
     dayLabel: dayFormatter.format(slot.startsAt),
     timeLabel: timeFormatter.format(slot.startsAt),
     isBooked: slot._count.bookings > 0,

@@ -1,6 +1,7 @@
 generator client {
-  provider = "prisma-client"
-  output   = "../src/generated/prisma"
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -34,11 +35,22 @@ model Slot {
   @@unique([serviceId, startsAt])
 }
 
+enum BookingStatus {
+  BOOKED
+  CANCELLED
+  COMPLETED
+}
+
 model Booking {
-  id            String   @id @default(cuid())
-  slotId        String   @unique
-  slot          Slot     @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  id            String        @id @default(cuid())
+  slotId        String
+  slot          Slot          @relation(fields: [slotId], references: [id], onDelete: Restrict)
   customerName  String
   customerEmail String
-  createdAt     DateTime @default(now())
+  status        BookingStatus @default(BOOKED)
+  cancelledAt   DateTime?
+  createdAt     DateTime      @default(now())
+
+  @@unique([slotId], map: "Booking_active_slotId_key", where: { status: { not: "CANCELLED" } })
+  @@index([slotId, status])
 }

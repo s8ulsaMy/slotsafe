@@ -62,8 +62,9 @@ export async function createBooking(input: unknown): Promise<BookingResult> {
   }
 
   // Fast-path check for sequential requests before attempting insert.
-  const existingBooking = await db.booking.findUnique({
-    where: { slotId },
+  // Only non-cancelled bookings occupy the slot.
+  const existingBooking = await db.booking.findFirst({
+    where: { slotId, status: { not: "CANCELLED" } },
     select: { id: true },
   });
 
@@ -89,6 +90,7 @@ export async function createBooking(input: unknown): Promise<BookingResult> {
         slotId,
         customerName,
         customerEmail,
+        status: "BOOKED",
       },
       select: { id: true },
     });
