@@ -9,6 +9,7 @@ import {
   confirmProposalInputSchema,
   createBookingProposal,
   createProposalInputSchema,
+  getBookingProposalStatus,
   type BookingProposal,
   type BookingProposalDeps,
   type ProposalStore,
@@ -572,4 +573,310 @@ test("delayed release from expired Request A does not delete Request B's active 
   releaseB();
   await reqB;
   assert.equal(store.locks.has(lockKey), false);
+});
+
+test("getBookingProposalStatus returns authoritative status, treats missing as unknown, and rejects cross-session access", async () => {
+  const sessionId = generateSessionId();
+  const otherSessionId = generateSessionId();
+  const store = createInMemoryProposalStore();
+  let currentTime = new Date("2026-12-16T10:00:00.000Z");
+
+  const deps: BookingProposalDeps = {
+    store,
+    fetchAvailability: async () => buildAvailability(),
+    bookSlot: async () => ({
+      ok: true,
+      bookingId: "booking_secret_123",
+      message: "Appointment booked! Your slot is confirmed.",
+    }),
+    findActiveBookingForSlot: async () => null,
+    now: () => currentTime,
+    generateProposalId: () => "status_test_proposal_id_1234567890abcdef",
+    generateLockToken: () => "lock_token_status_test_1234",
+  };
+
+  // Missing proposal -> unknown
+  const missing = await getBookingProposalStatus(
+    { proposalId: "missing_proposal_id_1234567890abcdef12" },
+    sessionId,
+    deps,
+  );
+  assert.equal(missing.ok, true);
+  if (missing.ok) {
+    assert.equal(missing.status, "unknown");
+  }
+
+  // Create pending proposal
+  const created = await createBookingProposal(
+    {
+      slotId: "slot_1",
+      customerName: "Jane Doe",
+      customerEmail: "jane@example.com",
+      timezone: "UTC",
+    },
+    sessionId,
+    deps,
+  );
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+
+  // Pending status
+  const pending = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    deps,
+  );
+  assert.equal(pending.ok, true);
+  if (pending.ok) {
+    assert.equal(pending.status, "pending");
+  }
+
+  // Cross-session lookup rejected with unknown status
+  const forbidden = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    otherSessionId,
+    deps,
+  );
+  assert.equal(forbidden.ok, false);
+  if (!forbidden.ok) {
+    assert.equal(forbidden.code, "FORBIDDEN");
+    assert.equal(forbidden.status, "unknown");
+  }
+
+  // Confirm booking and verify status becomes confirmed without exposing bookingId
+  const confirmedRes = await confirmBookingProposal(
+    { proposalId: created.proposal.id },
+    sessionId,
+    deps,
+  );
+  assert.equal(confirmedRes.ok, true);
+
+  const confirmedStatus = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    deps,
+  );
+  assert.equal(confirmedStatus.ok, true);
+  if (confirmedStatus.ok) {
+    assert.equal(confirmedStatus.status, "confirmed");
+    assert.equal(
+      JSON.stringify(confirmedStatus).includes("booking_secret_123"),
+      false,
+    );
+    assert.equal(JSON.stringify(confirmedStatus).includes(sessionId), false);
+  }
+
+  // Expired pending proposal -> expired
+  const created2 = await createBookingProposal(
+    {
+      slotId: "slot_1",
+      customerName: "Jane Doe",
+      customerEmail: "jane@example.com",
+      timezone: "UTC",
+    },
+    sessionId,
+    {
+      ...deps,
+      generateProposalId: () => "expired_test_proposal_id_1234567890abcd",
+    },
+  );
+  assert.equal(created2.ok, true);
+  if (!created2.ok) return;
+
+  currentTime = new Date("2026-12-16T10:15:00.000Z");
+  const expiredStatus = await getBookingProposalStatus(
+    { proposalId: created2.proposal.id },
+    sessionId,
+    deps,
+  );
+  assert.equal(expiredStatus.ok, true);
+  if (expiredStatus.ok) {
+    assert.equal(expiredStatus.status, "expired");
+  }
+});
+
+test("confirmBookingProposal preserves successful PostgreSQL booking even if Redis post-confirm update fails", async () => {
+  const sessionId = generateSessionId();
+  const baseStore = createInMemoryProposalStore();
+  let failConfirmedWrite = false;
+
+  const store: ProposalStore = {
+    ...baseStore,
+    async set(key, value, options) {
+      if (failConfirmedWrite && value.status === "confirmed") {
+        throw new Error("Redis write failed after DB commit");
+      }
+      return baseStore.set(key, value, options);
+    },
+  };
+
+  const deps: BookingProposalDeps = {
+    store,
+    fetchAvailability: async () => buildAvailability(),
+    bookSlot: async () => ({
+      ok: true,
+      bookingId: "booking_pg_ok",
+      message: "Appointment booked! Your slot is confirmed.",
+    }),
+    now: () => new Date("2026-12-16T10:00:00.000Z"),
+    generateProposalId: () => "pg_ok_redis_fail_proposal_id_1234567890",
+    generateLockToken: () => "lock_token_pg_ok_1234",
+  };
+
+  const created = await createBookingProposal(
+    {
+      slotId: "slot_1",
+      customerName: "Jane Doe",
+      customerEmail: "jane@example.com",
+      timezone: "UTC",
+    },
+    sessionId,
+    deps,
+  );
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+
+  failConfirmedWrite = true;
+  const confirmed = await confirmBookingProposal(
+    { proposalId: created.proposal.id },
+    sessionId,
+    deps,
+  );
+  assert.equal(confirmed.ok, true);
+  if (confirmed.ok) {
+    assert.equal(confirmed.bookingId, "booking_pg_ok");
+    assert.equal(confirmed.message, "Appointment booked! Your slot is confirmed.");
+  }
+
+  // Redis still has "pending", but PostgreSQL has the active booking for Jane -> confirmed
+  const statusAfterRedisFail = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...deps,
+      findActiveBookingForSlot: async () => ({
+        customerEmail: "JANE@example.com",
+      }),
+    },
+  );
+  assert.equal(statusAfterRedisFail.ok, true);
+  if (statusAfterRedisFail.ok) {
+    assert.equal(statusAfterRedisFail.status, "confirmed");
+    assert.equal(
+      JSON.stringify(statusAfterRedisFail).includes("booking_pg_ok"),
+      false,
+    );
+    assert.equal(
+      JSON.stringify(statusAfterRedisFail).toLowerCase().includes("jane@example.com"),
+      false,
+    );
+  }
+});
+
+test("getBookingProposalStatus handles all five PostgreSQL verification outcomes safely", async () => {
+  const sessionId = generateSessionId();
+  const store = createInMemoryProposalStore();
+  let currentTime = new Date("2026-12-16T10:00:00.000Z");
+
+  const baseDeps: BookingProposalDeps = {
+    store,
+    fetchAvailability: async () => buildAvailability(),
+    bookSlot: async () => ({
+      ok: true,
+      bookingId: "booking_1",
+      message: "ok",
+    }),
+    now: () => currentTime,
+    generateProposalId: () => "five_outcomes_proposal_id_1234567890abcd",
+    generateLockToken: () => "lock_token_five_outcomes",
+  };
+
+  const created = await createBookingProposal(
+    {
+      slotId: "slot_1",
+      customerName: "Jane Doe",
+      customerEmail: "jane@example.com",
+      timezone: "UTC",
+    },
+    sessionId,
+    baseDeps,
+  );
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+
+  // 1. Matching active booking -> confirmed
+  const matched = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...baseDeps,
+      findActiveBookingForSlot: async () => ({
+        customerEmail: "jane@example.com",
+      }),
+    },
+  );
+  assert.equal(matched.ok, true);
+  if (matched.ok) assert.equal(matched.status, "confirmed");
+
+  // 2. Active booking belonging to a different customer -> failed (never confirmed, no PII leaked)
+  const otherCustomer = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...baseDeps,
+      findActiveBookingForSlot: async () => ({
+        customerEmail: "other@example.com",
+      }),
+    },
+  );
+  assert.equal(otherCustomer.ok, true);
+  if (otherCustomer.ok) {
+    assert.equal(otherCustomer.status, "failed");
+    assert.equal(
+      JSON.stringify(otherCustomer).includes("other@example.com"),
+      false,
+    );
+  }
+
+  // 3. No active booking and not expired -> pending
+  const stillPending = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...baseDeps,
+      findActiveBookingForSlot: async () => null,
+    },
+  );
+  assert.equal(stillPending.ok, true);
+  if (stillPending.ok) assert.equal(stillPending.status, "pending");
+
+  // 4. PostgreSQL verification fails -> unknown
+  const dbError = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...baseDeps,
+      findActiveBookingForSlot: async () => {
+        throw new Error("DB connection failed");
+      },
+    },
+  );
+  assert.equal(dbError.ok, false);
+  if (!dbError.ok) {
+    assert.equal(dbError.code, "STORE_UNAVAILABLE");
+    assert.equal(dbError.status, "unknown");
+  }
+
+  // 5. Proposal expired -> expired (without trusting stale pending)
+  currentTime = new Date("2026-12-16T10:15:00.000Z");
+  const expired = await getBookingProposalStatus(
+    { proposalId: created.proposal.id },
+    sessionId,
+    {
+      ...baseDeps,
+      findActiveBookingForSlot: async () => null,
+    },
+  );
+  assert.equal(expired.ok, true);
+  if (expired.ok) assert.equal(expired.status, "expired");
 });

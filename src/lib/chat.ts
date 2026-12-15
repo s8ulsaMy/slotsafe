@@ -11,6 +11,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createAiTools } from "@/lib/ai-tools";
 import {
+  getBookingProposalStatus,
+  type ProposalStatusResult,
+} from "@/lib/booking-proposal";
+import {
   buildSessionCookieHeader,
   generateSessionId,
   getSessionIdFromRequest,
@@ -35,7 +39,11 @@ const chatMessagePartSchema = z.union([
     .passthrough(),
   z
     .object({
-      type: z.string().regex(/^tool-(get_availability|propose_booking)$/),
+      type: z
+        .string()
+        .regex(
+          /^tool-(get_availability|propose_booking|get_proposal_status)$/,
+        ),
     })
     .passthrough(),
 ]);
@@ -86,43 +94,116 @@ function extractTextLength(
   return { totalChars, maxSingleMessageChars, lastUserText };
 }
 
-function buildSystemPrompt(todayUtc: string): string {
-  return [
+export type VerifiedProposalSummary = {
+  proposalId: string;
+  status: "pending" | "confirmed" | "expired" | "failed" | "cancelled" | "unknown";
+  serviceName?: string;
+  startTime?: string;
+  timezone?: string;
+};
+
+/**
+ * Extracts unique proposal IDs from prior `tool-propose_booking` outputs in
+ * the conversation without trusting any client-supplied status fields.
+ */
+export function extractProposalIdsFromMessages(
+  messages: z.infer<typeof chatRequestSchema>["messages"],
+): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+
+  for (const msg of messages) {
+    for (const part of msg.parts) {
+      if (part.type !== "tool-propose_booking") continue;
+      const output = (part as { output?: unknown }).output;
+      if (!output || typeof output !== "object") continue;
+      const proposal = (output as { proposal?: unknown }).proposal;
+      if (!proposal || typeof proposal !== "object") continue;
+      const id = (proposal as { id?: unknown }).id;
+      if (typeof id === "string" && id.trim() && !seen.has(id.trim())) {
+        seen.add(id.trim());
+        ids.push(id.trim());
+      }
+    }
+  }
+
+  return ids;
+}
+
+export function buildSystemPrompt(
+  todayUtc: string,
+  verifiedProposals: VerifiedProposalSummary[] = [],
+): string {
+  const lines = [
     "You are SlotSafe's appointment booking assistant.",
     `Current UTC date reference: ${todayUtc}.`,
     "",
     "Strict rules:",
-    "1. You ONLY have two tools: `get_availability` (read-only) and `propose_booking` (creates a pending proposal only).",
+    "1. You ONLY have three tools: `get_availability` (read-only), `propose_booking` (creates a pending proposal only), and `get_proposal_status` (read-only).",
     "2. Never invent service IDs, slot IDs, dates, or times. Always call `get_availability` for real slots.",
     "3. NEVER assume a business or customer timezone. If the customer has not explicitly provided an IANA timezone (e.g. 'America/New_York', 'Asia/Kolkata', 'UTC'), ask them for their IANA timezone before calling `get_availability` or `propose_booking`.",
     "4. To propose a booking, you need a specific available slot from `get_availability`, the customer's full name, email address, and explicit IANA timezone.",
-    "5. `propose_booking` does NOT confirm or book the appointment. Never tell or imply to the customer that their appointment is booked or confirmed. Tell them to review the confirmation card and click the Confirm button to finalize the booking.",
+    "5. `propose_booking` does NOT confirm or book the appointment, and typing 'Confirm' in chat does NOT confirm a booking. You may tell the customer their appointment is confirmed ONLY when the server-verified proposal status is `confirmed`. If the status is `pending`, tell them to click the Confirm Booking button on the proposal card. If the status is `expired`, `failed`, `cancelled`, or `unknown`, never claim the booking is confirmed or pending.",
     "6. Keep responses concise, helpful, and factual.",
-  ].join("\n");
+  ];
+
+  if (verifiedProposals.length > 0) {
+    lines.push(
+      "",
+      "Server-verified proposal statuses for this session (authoritative over earlier tool outputs in chat history):",
+    );
+    for (const item of verifiedProposals) {
+      const details = [
+        item.serviceName ? `service=${item.serviceName}` : null,
+        item.startTime ? `startTime=${item.startTime}` : null,
+        item.timezone ? `timezone=${item.timezone}` : null,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      lines.push(
+        `- proposalId=${item.proposalId}: status=${item.status}${details ? ` (${details})` : ""}`,
+      );
+    }
+  }
+
+  return lines.join("\n");
 }
 
 export type ChatHandlerDeps = {
   getApiKey: () => string | undefined;
   now: () => Date;
+  getProposalStatus?: (
+    proposalId: string,
+    sessionId: string,
+  ) => Promise<ProposalStatusResult>;
   createStreamResponse: (params: {
     apiKey: string;
     sessionId: string;
     messages: UIMessage[];
     todayUtc: string;
+    verifiedProposals: VerifiedProposalSummary[];
   }) => Promise<Response>;
 };
 
 const defaultDeps: ChatHandlerDeps = {
   getApiKey: () => process.env.GEMINI_API_KEY?.trim(),
   now: () => new Date(),
-  async createStreamResponse({ apiKey, sessionId, messages, todayUtc }) {
+  getProposalStatus: (proposalId, sessionId) =>
+    getBookingProposalStatus({ proposalId }, sessionId),
+  async createStreamResponse({
+    apiKey,
+    sessionId,
+    messages,
+    todayUtc,
+    verifiedProposals,
+  }) {
     const google = createGoogleGenerativeAI({ apiKey });
     const tools = createAiTools({ sessionId });
     const modelMessages = await convertToModelMessages(messages, { tools });
 
     const result = streamText({
       model: google(CHAT_MODEL),
-      system: buildSystemPrompt(todayUtc),
+      system: buildSystemPrompt(todayUtc, verifiedProposals),
       messages: modelMessages,
       tools,
       stopWhen: stepCountIs(5),
@@ -225,11 +306,36 @@ export async function handleChatPost(
 
   try {
     const todayUtc = deps.now().toISOString().slice(0, 10);
+    const proposalIds = extractProposalIdsFromMessages(parsed.data.messages);
+    const lookupStatus =
+      deps.getProposalStatus ?? defaultDeps.getProposalStatus!;
+
+    const verifiedProposals: VerifiedProposalSummary[] = await Promise.all(
+      proposalIds.map(async (proposalId): Promise<VerifiedProposalSummary> => {
+        try {
+          const statusResult = await lookupStatus(proposalId, sessionId);
+          if (!statusResult.ok) {
+            return { proposalId, status: "unknown" };
+          }
+          return {
+            proposalId,
+            status: statusResult.status,
+            serviceName: statusResult.serviceName,
+            startTime: statusResult.startTime,
+            timezone: statusResult.timezone,
+          };
+        } catch {
+          return { proposalId, status: "unknown" };
+        }
+      }),
+    );
+
     const response = await deps.createStreamResponse({
       apiKey,
       sessionId,
       messages: parsed.data.messages as unknown as UIMessage[],
       todayUtc,
+      verifiedProposals,
     });
     return attachCookieIfNew(response);
   } catch (error) {

@@ -2,8 +2,10 @@ import { tool } from "ai";
 import { z } from "zod";
 import { getAvailability, type AvailabilityData } from "@/lib/availability";
 import {
+  confirmProposalInputSchema,
   createBookingProposal,
   createProposalInputSchema,
+  getBookingProposalStatus,
 } from "@/lib/booking-proposal";
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -585,9 +587,23 @@ export function createProposeBookingTool(sessionId: string) {
   });
 }
 
+/**
+ * Creates a session-bound read-only `get_proposal_status` tool so the assistant
+ * can verify the authoritative server-side status of a booking proposal.
+ */
+export function createGetProposalStatusTool(sessionId: string) {
+  return tool({
+    description:
+      "Read-only tool to check the authoritative server-side status of an existing booking proposal for this session (e.g. pending, confirmed, expired, failed, or unknown). Never confirms or modifies bookings.",
+    inputSchema: confirmProposalInputSchema,
+    execute: async (input) => getBookingProposalStatus(input, sessionId),
+  });
+}
+
 export function createAiTools(options: { sessionId: string }) {
   return {
     get_availability: getAvailabilityTool,
     propose_booking: createProposeBookingTool(options.sessionId),
+    get_proposal_status: createGetProposalStatusTool(options.sessionId),
   } as const;
 }

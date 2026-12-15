@@ -6,6 +6,7 @@ import {
   createBooking,
   type BookingResult,
 } from "@/lib/booking";
+import { db } from "@/lib/db";
 import { getRedis } from "@/lib/redis";
 import { isValidSessionId, sessionIdsMatch } from "@/lib/session";
 
@@ -113,6 +114,29 @@ export type ConfirmProposalResult =
       error: string;
     };
 
+export type ProposalStatusResult =
+  | {
+      ok: true;
+      status: BookingProposalStatus | "unknown";
+      proposalId: string;
+      serviceName?: string;
+      startTime?: string;
+      endTime?: string;
+      timezone?: string;
+      expiresAt?: string;
+      message: string;
+    }
+  | {
+      ok: false;
+      code:
+        | "VALIDATION_ERROR"
+        | "INVALID_SESSION"
+        | "FORBIDDEN"
+        | "STORE_UNAVAILABLE";
+      status: "unknown";
+      error: string;
+    };
+
 export type ProposalStore = {
   get(key: string): Promise<BookingProposal | null>;
   set(
@@ -132,6 +156,9 @@ export type BookingProposalDeps = {
     customerName: string;
     customerEmail: string;
   }) => Promise<BookingResult>;
+  findActiveBookingForSlot?: (
+    slotId: string,
+  ) => Promise<{ customerEmail: string } | null>;
   now: () => Date;
   generateProposalId: () => string;
   generateLockToken: () => string;
@@ -181,6 +208,11 @@ const defaultDeps: BookingProposalDeps = {
   store: createRedisProposalStore(),
   fetchAvailability: getAvailability,
   bookSlot: createBooking,
+  findActiveBookingForSlot: (slotId: string) =>
+    db.booking.findFirst({
+      where: { slotId, status: { not: "CANCELLED" } },
+      select: { customerEmail: true },
+    }),
   now: () => new Date(),
   generateProposalId: () => randomBytes(32).toString("base64url"),
   generateLockToken: () => randomBytes(16).toString("base64url"),
@@ -492,4 +524,124 @@ export async function confirmBookingProposal(
   } finally {
     await deps.store.releaseLock(lockKey, lockToken).catch(() => {});
   }
+}
+
+/**
+ * Read-only, session-scoped lookup of a booking proposal's authoritative status.
+ * Missing or unavailable Redis records are reported as `unknown` so callers
+ * never claim a proposal is confirmed or pending without reliable verification.
+ */
+export async function getBookingProposalStatus(
+  rawInput: unknown,
+  sessionId: string | null | undefined,
+  deps: Pick<
+    BookingProposalDeps,
+    "store" | "now" | "findActiveBookingForSlot"
+  > = defaultDeps,
+): Promise<ProposalStatusResult> {
+  if (!isValidSessionId(sessionId)) {
+    return {
+      ok: false,
+      code: "INVALID_SESSION",
+      status: "unknown",
+      error: "A valid browser session is required to check proposal status.",
+    };
+  }
+
+  const parsed = confirmProposalInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "VALIDATION_ERROR",
+      status: "unknown",
+      error: parsed.error.issues[0]?.message ?? "Invalid proposal identifier.",
+    };
+  }
+
+  const { proposalId } = parsed.data;
+
+  let proposal: BookingProposal | null;
+  try {
+    proposal = await deps.store.get(getProposalKey(proposalId));
+  } catch {
+    return {
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      status: "unknown",
+      error: "Unable to verify booking proposal status.",
+    };
+  }
+
+  if (!proposal) {
+    return {
+      ok: true,
+      status: "unknown",
+      proposalId,
+      message:
+        "Proposal status is unknown because the proposal record was not found or has expired from temporary storage.",
+    };
+  }
+
+  if (!sessionIdsMatch(proposal.sessionId, sessionId)) {
+    return {
+      ok: false,
+      code: "FORBIDDEN",
+      status: "unknown",
+      error: "You are not authorized to access this booking proposal.",
+    };
+  }
+
+  const nowMs = deps.now().getTime();
+  const expiresAtMs = Date.parse(proposal.expiresAt);
+  let effectiveStatus: BookingProposalStatus =
+    proposal.status === "pending" &&
+    (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs)
+      ? "expired"
+      : proposal.status;
+
+  if (effectiveStatus === "pending") {
+    const findActiveBooking =
+      deps.findActiveBookingForSlot ?? defaultDeps.findActiveBookingForSlot!;
+    try {
+      const activeBooking = await findActiveBooking(proposal.slotId);
+      if (activeBooking) {
+        const bookingEmail = activeBooking.customerEmail.trim().toLowerCase();
+        const proposalEmail = proposal.customerEmail.trim().toLowerCase();
+        effectiveStatus =
+          bookingEmail === proposalEmail ? "confirmed" : "failed";
+      }
+    } catch {
+      return {
+        ok: false,
+        code: "STORE_UNAVAILABLE",
+        status: "unknown",
+        error: "Unable to verify booking status against the database.",
+      };
+    }
+  }
+
+  const statusMessages: Record<BookingProposalStatus, string> = {
+    pending:
+      "Proposal is pending explicit customer confirmation. Tell the customer to click the Confirm Booking button on the proposal card.",
+    confirmed:
+      "Booking is confirmed in the database. You may inform the customer that their appointment is confirmed.",
+    expired:
+      "Proposal has expired and was not booked. Ask the customer to request a new slot.",
+    failed:
+      "Proposal confirmation failed and was not booked. Ask the customer to choose another available slot.",
+    cancelled:
+      "Proposal was cancelled and is not booked.",
+  };
+
+  return {
+    ok: true,
+    status: effectiveStatus,
+    proposalId: proposal.id,
+    serviceName: proposal.serviceName,
+    startTime: proposal.startTime,
+    endTime: proposal.endTime,
+    timezone: proposal.timezone,
+    expiresAt: proposal.expiresAt,
+    message: statusMessages[effectiveStatus],
+  };
 }
