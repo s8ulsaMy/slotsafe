@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createBooking } from "@/server/booking";
 import type { ServiceItem, SlotItem } from "@/lib/availability";
@@ -21,16 +21,132 @@ export function BookingSlots({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
 
+  const [resyncState, setResyncState] = useState<{
+    sourceSlots: SlotItem[];
+    slots: SlotItem[];
+  } | null>(null);
+  const [liveBookedIds, setLiveBookedIds] = useState<Record<string, true>>({});
+  const latestSlotsPropRef = useRef(slots);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(
     initialServiceId
   );
   const [selectedSlot, setSelectedSlot] = useState<SlotItem | null>(null);
+  const selectedSlotRef = useRef<SlotItem | null>(selectedSlot);
   const [customerName, setCustomerName] = useState("");
   const [customerEmail, setCustomerEmail] = useState("");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    latestSlotsPropRef.current = slots;
+  }, [slots]);
+
+  useEffect(() => {
+    selectedSlotRef.current = selectedSlot;
+  }, [selectedSlot]);
+
+  const effectiveSlots = useMemo(() => {
+    const base =
+      resyncState && resyncState.sourceSlots === slots
+        ? resyncState.slots
+        : slots;
+    return base.map((slot) =>
+      liveBookedIds[slot.id] ? { ...slot, isBooked: true } : slot
+    );
+  }, [resyncState, slots, liveBookedIds]);
+
+  // Subscribe to real-time availability updates while mounted.
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+
+    let isDisposed = false;
+    let isRefreshing = false;
+    const eventSource = new EventSource("/api/availability/events");
+
+    function clearSelectedIfBooked(bookedIds: Set<string>) {
+      const currentSelected = selectedSlotRef.current;
+      if (currentSelected && bookedIds.has(currentSelected.id)) {
+        setSelectedSlot(null);
+        setFeedback({
+          type: "error",
+          text: "This slot was just booked. Please choose another time.",
+        });
+      }
+    }
+
+    async function refreshFromServer() {
+      if (isRefreshing || isDisposed) return;
+      isRefreshing = true;
+
+      try {
+        const res = await fetch("/api/availability", { cache: "no-store" });
+        if (!res.ok || isDisposed) return;
+        const data = (await res.json()) as { slots?: unknown };
+        if (!Array.isArray(data.slots) || isDisposed) return;
+
+        const nextSlots = data.slots as SlotItem[];
+        setResyncState({
+          sourceSlots: latestSlotsPropRef.current,
+          slots: nextSlots,
+        });
+
+        const bookedIds = new Set(
+          nextSlots.filter((s) => s.isBooked).map((s) => s.id)
+        );
+        clearSelectedIfBooked(bookedIds);
+      } catch {
+        // Ignore transient resync failures; PostgreSQL remains authoritative.
+      } finally {
+        isRefreshing = false;
+      }
+    }
+
+    const handleAvailability = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          type?: unknown;
+          slotId?: unknown;
+          isBooked?: unknown;
+        };
+        if (
+          payload.type !== "slot_booked" ||
+          typeof payload.slotId !== "string" ||
+          payload.isBooked !== true
+        ) {
+          return;
+        }
+
+        const bookedSlotId = payload.slotId;
+        setLiveBookedIds((prev) =>
+          prev[bookedSlotId] ? prev : { ...prev, [bookedSlotId]: true }
+        );
+        clearSelectedIfBooked(new Set([bookedSlotId]));
+      } catch {
+        // Ignore malformed SSE payloads.
+      }
+    };
+
+    const handleResync = () => {
+      void refreshFromServer();
+    };
+
+    // Refresh on initial open and every reconnect so events between SSR and SSE open are never missed.
+    eventSource.onopen = () => {
+      void refreshFromServer();
+    };
+
+    eventSource.addEventListener("availability", handleAvailability);
+    eventSource.addEventListener("availability_resync", handleResync);
+
+    return () => {
+      isDisposed = true;
+      eventSource.removeEventListener("availability", handleAvailability);
+      eventSource.removeEventListener("availability_resync", handleResync);
+      eventSource.close();
+    };
+  }, []);
 
   // Keep selectedServiceId in sync with browser Back/Forward navigation.
   useEffect(() => {
@@ -57,7 +173,7 @@ export function BookingSlots({
     if (!selectedService) return [];
 
     const dayMap = new Map<string, SlotItem[]>();
-    for (const slot of slots) {
+    for (const slot of effectiveSlots) {
       if (slot.serviceId !== selectedService.id) continue;
 
       const existing = dayMap.get(slot.dayLabel);
@@ -72,7 +188,7 @@ export function BookingSlots({
       dayLabel,
       slots: daySlots,
     }));
-  }, [slots, selectedService]);
+  }, [effectiveSlots, selectedService]);
 
   function handleSelectService(serviceId: string) {
     if (serviceId === selectedService?.id) return;
