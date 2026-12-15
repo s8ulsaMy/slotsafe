@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { connection } from "next/server";
-import { db } from "@/lib/db";
+import { getAvailability } from "@/lib/availability";
 import {
   BookingSlots,
   type ServiceItem,
@@ -12,17 +12,6 @@ type HomeProps = {
   searchParams: Promise<{ service?: string }>;
 };
 
-const dayFormatter = new Intl.DateTimeFormat("en-US", {
-  weekday: "short",
-  month: "short",
-  day: "numeric",
-});
-
-const timeFormatter = new Intl.DateTimeFormat("en-US", {
-  hour: "numeric",
-  minute: "2-digit",
-});
-
 async function BookingContent({
   searchParams,
 }: {
@@ -32,45 +21,15 @@ async function BookingContent({
   await connection();
 
   const params = await searchParams;
-  const now = new Date();
 
   let health: "connected" | "error" = "connected";
   let services: ServiceItem[] = [];
   let slots: SlotItem[] = [];
 
   try {
-    // Fetch all services and upcoming slots in parallel, deriving DB health from query success.
-    const [rawServices, rawSlots] = await Promise.all([
-      db.service.findMany({
-        orderBy: { name: "asc" },
-        select: {
-          id: true,
-          name: true,
-          durationMinutes: true,
-        },
-      }),
-      db.slot.findMany({
-        where: { startsAt: { gte: now } },
-        select: {
-          id: true,
-          serviceId: true,
-          startsAt: true,
-          _count: {
-            select: { bookings: true },
-          },
-        },
-        orderBy: { startsAt: "asc" },
-      }),
-    ]);
-
-    services = rawServices;
-    slots = rawSlots.map((slot) => ({
-      id: slot.id,
-      serviceId: slot.serviceId,
-      dayLabel: dayFormatter.format(slot.startsAt),
-      timeLabel: timeFormatter.format(slot.startsAt),
-      isBooked: slot._count.bookings > 0,
-    }));
+    const availability = await getAvailability();
+    services = availability.services;
+    slots = availability.slots;
   } catch (error) {
     console.error("Failed to load booking data:", error);
     health = "error";

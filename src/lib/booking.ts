@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Prisma } from "@/generated/prisma/client";
+import { invalidateAvailabilityCache } from "@/lib/availability";
 import { db } from "@/lib/db";
 
 export const bookingInputSchema = z.object({
@@ -90,6 +91,8 @@ export async function createBooking(input: unknown): Promise<BookingResult> {
       },
       select: { id: true },
     });
+
+    await invalidateAvailabilityCache();
 
     return {
       ok: true,

@@ -3,20 +3,9 @@
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createBooking } from "@/server/booking";
+import type { ServiceItem, SlotItem } from "@/lib/availability";
 
-export type ServiceItem = {
-  id: string;
-  name: string;
-  durationMinutes: number;
-};
-
-export type SlotItem = {
-  id: string;
-  serviceId: string;
-  dayLabel: string;
-  timeLabel: string;
-  isBooked: boolean;
-};
+export type { ServiceItem, SlotItem };
 
 type BookingSlotsProps = {
   services: ServiceItem[];
